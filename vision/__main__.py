@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
-from .data import prepare, FrameDataset, pack
+from .data import prepare, pack, open_dataset
 from .runtime import load_model, device_for
 from .evaluate import evaluate
 from .train import train
@@ -53,6 +53,7 @@ def main():
     p.add_argument('--preview-every', type=int, default=5)
     p.add_argument('--data-root')
     p.add_argument('--cache')
+    p.add_argument('--cache-shards', type=int, default=3)
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--beta', type=float, default=1e-3)
     p.add_argument('--warmup-steps', type=int, default=1000)
@@ -68,6 +69,7 @@ def main():
         p.add_argument('--output', required=True)
         p.add_argument('--data-root')
         p.add_argument('--cache')
+        p.add_argument('--cache-shards', type=int, default=3)
         p.add_argument('--split', choices=['train','val','test'], default='test')
         p.add_argument('--batch-size', type=int, default=8)
         p.add_argument('--device', choices=['auto','cpu','mps','cuda'], default='auto')
@@ -88,7 +90,7 @@ def main():
     else:
         device = device_for(args.device)
         model, checkpoint = load_model(args.checkpoint, device)
-        dataset = FrameDataset(args.manifest, args.split, full_sequence=args.command == 'encode',data_root=args.data_root,cache=args.cache)
+        dataset = open_dataset(args.manifest, args.split, full_sequence=args.command == 'encode',data_root=args.data_root,cache=args.cache,cache_shards=args.cache_shards)
         if checkpoint['data_fingerprint'] != dataset.manifest['fingerprint']:
             raise ValueError('Checkpoint and dataset manifest differ')
         if args.command == 'evaluate':

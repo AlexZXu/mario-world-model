@@ -47,6 +47,10 @@ Prepare verifies image hashes, dimensions, and frame continuity, deduplicates ex
 
 Balanced training includes every sampled frame each epoch and oversamples shorter levels to match the longest. This guarantees all represented levels are visited, unlike replacement-only random sampling. `--uniform-sampling` uses each frame once. DDP partitions the same seeded global order across ranks, padding a few repeated examples to equalize rank lengths. `--max-batches` truncates coverage and is only for smoke checks.
 
+## Sharded collection and AWS training
+
+For datasets too large for one machine, use [the AWS shard workflow](AWS.md). It collects bounded groups of complete episodes on a CPU instance, verifies uploads to S3 before cleaning scratch, and publishes immutable snapshots. Train/evaluate directly from a snapshot with a bounded local ZIP cache and shard-local sampling; no full-dataset `prepare`/`pack` step is needed. Existing local manifests remain supported.
+
 ## Long runs on a server
 
 Transfer the repository, split manifest, packed cache, and optionally the original recordings. New manifests use paths relative to a recorded data root; pass `--data-root /new/location` after moving recordings. The fingerprint stays unchanged. A packed cache alone is sufficient for train/evaluate. Dense latent export requires original recordings. Old absolute-path manifests should be prepared again before a new server run.

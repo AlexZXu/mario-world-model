@@ -1,5 +1,6 @@
 """Single-device/torchrun trainer with restartable optimizer-step checkpoints."""
 import copy
+from itertools import islice
 from contextlib import nullcontext
 from dataclasses import asdict
 import json
@@ -12,7 +13,8 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, BatchSampler
 from .model import VisionVAE, VAEConfig, detail_loss
-from .data import FrameDataset
+from .data import open_dataset
+from .shards import ShardDataset, ShardSampler
 from .runtime import device_for, seed_everything, load_model, save_checkpoint
 from .evaluate import evaluate, roi_mask
 from .sampling import EpochSampler
@@ -75,9 +77,10 @@ def _train(args, device, rank, world):
     if precision!='fp32' and device.type!='cuda': raise ValueError('Mixed precision requires CUDA; use fp32 on MPS/CPU')
     if precision=='bf16' and not torch.cuda.is_bf16_supported(): raise ValueError('CUDA device does not support bf16')
     seed_everything(args.seed+rank)
-    dataset_options=dict(data_root=getattr(args,'data_root',None),cache=getattr(args,'cache',None))
-    training=FrameDataset(args.manifest,'train',**dataset_options)
-    validation=FrameDataset(args.manifest,'val',**dataset_options)
+    dataset_options=dict(data_root=getattr(args,'data_root',None),cache=getattr(args,'cache',None),
+                         cache_shards=getattr(args,'cache_shards',3))
+    training=open_dataset(args.manifest,'train',**dataset_options)
+    validation=open_dataset(args.manifest,'val',**dataset_options)
     config=VAEConfig(args.latent_dim,args.base_channels,getattr(args,'architecture','vector'),
         getattr(args,'latent_channels',8),getattr(args,'residual_blocks',2),not getattr(args,'no_attention',False),
         getattr(args,'downsample_factor',16),getattr(args,'gradient_checkpointing',False))
@@ -132,12 +135,16 @@ def _train(args, device, rank, world):
         if world>1: dist.barrier()
     for epoch in range(start_epoch,args.epochs):
         started=time.monotonic();wrapped.train()
-        sampler=EpochSampler(training.records,args.seed,epoch,rank,world,not options['uniform_sampling'])
-        batches=list(BatchSampler(sampler,args.batch_size,drop_last=False))
-        if args.max_batches: batches=batches[:args.max_batches]
+        sampler=(ShardSampler(training,args.seed,epoch,rank,world,not options['uniform_sampling'])
+                 if isinstance(training,ShardDataset) else
+                 EpochSampler(training.records,args.seed,epoch,rank,world,not options['uniform_sampling']))
+        batches=BatchSampler(sampler,args.batch_size,drop_last=False)
+        num_batches=min(len(batches),args.max_batches) if args.max_batches else len(batches)
         offset=next_batch if epoch==start_epoch else 0
-        if offset>len(batches): raise ValueError('Invalid checkpoint batch position')
-        loader=DataLoader(training,batch_sampler=batches[offset:],num_workers=options['workers'],
+        if offset>num_batches: raise ValueError('Invalid checkpoint batch position')
+        if isinstance(sampler,ShardSampler):
+            sampler.read_start=offset*args.batch_size*world
+        loader=DataLoader(training,batch_sampler=islice(batches,offset,num_batches),num_workers=options['workers'],
             pin_memory=device.type=='cuda',generator=torch.Generator().manual_seed(args.seed+epoch),
             **({'prefetch_factor':2} if options['workers'] else {}))
         # Partial totals are globally reduced in checkpoints, not rank-local.
@@ -147,8 +154,8 @@ def _train(args, device, rank, world):
         for local_batch,(images,indices) in enumerate(loader):
             batch=offset+local_batch
             group_start=(batch//options['accum_steps'])*options['accum_steps']
-            group_end=min(group_start+options['accum_steps'],len(batches))
-            count_in_group=sum(len(b) for b in batches[group_start:group_end])
+            group_end=min(group_start+options['accum_steps'],num_batches)
+            count_in_group=min(group_end*args.batch_size,len(sampler))-group_start*args.batch_size
             update=batch+1==group_end
             beta=args.beta*min(1.,(step+1)/max(1,args.warmup_steps))
             images=images.to(device,non_blocking=True)
@@ -177,8 +184,8 @@ def _train(args, device, rank, world):
                     decay=min(options['ema_decay'],(1+step)/(10+step))
                     with torch.no_grad():
                         for e,p in zip(ema.parameters(),model.parameters()): e.lerp_(p,1-decay)
-            if rank==0 and (step%25==0 or batch+1==len(batches)):
-                print(f'epoch={epoch+1} batch={batch+1}/{len(batches)} step={step} mse={float(metrics["mse"].detach()):.6f} lr={lr:.3g}',flush=True)
+            if rank==0 and (step%25==0 or batch+1==num_batches):
+                print(f'epoch={epoch+1} batch={batch+1}/{num_batches} step={step} mse={float(metrics["mse"].detach()):.6f} lr={lr:.3g}',flush=True)
             if options['checkpoint_every'] and step%options['checkpoint_every']==0 and not skipped:
                 totals=_totals(sums,prior,device,world)
                 checkpoint(epoch,batch+1,totals)

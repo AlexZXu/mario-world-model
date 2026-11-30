@@ -215,11 +215,13 @@ def test_mid_epoch_resume_with_accumulation_and_ema(recordings,tmp_path,monkeypa
     assert a['scaler']==b['scaler']
 
 
-def test_two_process_cpu_training_and_resume(recordings,tmp_path):
+@pytest.mark.parametrize('sharded', [False, True])
+def test_two_process_cpu_training_and_resume(recordings,tmp_path,request,sharded):
     import os
     import subprocess
     import sys
     manifest=tmp_path/'split.json';prepare([recordings],manifest,stride=1)
+    if sharded: manifest=request.getfixturevalue('shard_snapshot')
     output=tmp_path/'ddp'
     import socket
     with socket.socket() as listener:
@@ -228,6 +230,8 @@ def test_two_process_cpu_training_and_resume(recordings,tmp_path):
         '-m','vision','train','--manifest',str(manifest),'--output',str(output),
         '--device','cpu','--architecture','vector','--base-channels','4','--latent-dim','8',
         '--batch-size','1','--accum-steps','2','--checkpoint-every','1','--preview-every','0']
+    if sharded:
+        command+=['--cache',str(tmp_path/'cache'),'--cache-shards','2','--max-batches','2']
     for epochs in (1,2):
         args=command+['--epochs',str(epochs)]
         if epochs==2:args+=['--resume',str(output/'last.pt')]
@@ -235,7 +239,7 @@ def test_two_process_cpu_training_and_resume(recordings,tmp_path):
         assert result.returncode==0,result.stdout+result.stderr
     _,checkpoint=load_model(output/'last.pt',torch.device('cpu'))
     assert checkpoint['world_size']==2 and checkpoint['epoch']==2
-    assert checkpoint['global_step']==4 and len(checkpoint['rng_states'])==2
+    assert checkpoint['global_step']==(2 if sharded else 4) and len(checkpoint['rng_states'])==2
     assert len((output/'history.jsonl').read_text().splitlines())==2
 
 
@@ -279,3 +283,216 @@ def test_spatial_cli_export_preserves_dense_alignment(recordings,tmp_path):
     assert metadata['latent_shape']==[2,30,32] and metadata['stride']==1
     rows=[json.loads(s) for s in (output/'index.jsonl').read_text().splitlines()]
     assert [r['action'] for r in rows]==[1,1,None]
+
+
+@pytest.fixture
+def shard_snapshot(recordings, tmp_path):
+    from vision.shards import build_shard, fingerprint, SCHEMA
+    # Enough distinct trajectories to populate hash-based splits deterministically.
+    import shutil
+    for ep in range(4, 24):
+        folder = recordings / f'episode-{ep:05}'
+        shutil.copytree(recordings/'episode-00000', folder)
+        rows = []
+        for f in range(3):
+            path = folder/'rgb'/f'{f:06}.png'
+            Image.new('RGB', (256, 240), (ep*9, f*30, 99)).save(path)
+            row = json.loads((folder/'steps.jsonl').read_text().splitlines()[f])
+            row['rgb_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+            row['terminated'] = f == 2
+            row['truncated'] = False
+            rows.append(row)
+        (folder/'steps.jsonl').write_text('\n'.join(map(json.dumps, rows))+'\n')
+    entries = []
+    for i in range(6):
+        root = tmp_path/f'part-{i}'
+        root.mkdir()
+        for ep in range(i*4, i*4+4):
+            shutil.copytree(recordings/f'episode-{ep:05}', root/f'episode-{ep:05}')
+        path = tmp_path/f'shard-{i}.zip'
+        entry = build_shard(root, path, stride=2)
+        entry.update(uri=str(path), level='1-1')
+        entries.append(entry)
+    snapshot = dict(schema=SCHEMA, stride=2, shards=entries)
+    snapshot['fingerprint'] = fingerprint(snapshot)
+    path = tmp_path/'snapshot.json'
+    path.write_text(json.dumps(snapshot))
+    return path
+
+
+def test_shards_preserve_trajectories_splits_and_bounded_cache(shard_snapshot, tmp_path):
+    import zipfile
+    from vision.shards import ShardDataset, build_shard, episode_split
+    snapshot = json.loads(shard_snapshot.read_text())
+    identities = {}
+    for split in ('train', 'val', 'test'):
+        dataset = ShardDataset(shard_snapshot, split, tmp_path/'cache', 2)
+        for i in range(len(dataset)):
+            image, index = dataset[i]
+            record = dataset.records[i]
+            assert image.shape == (3, 240, 256) and index == i
+            assert episode_split(record['episode']) == split
+            assert identities.setdefault(record['episode'], split) == split
+            assert len(list((tmp_path/'cache').glob('*.zip'))) <= 2
+            assert len(dataset._metadata) <= 2
+    with zipfile.ZipFile(snapshot['shards'][-1]['uri']) as z:
+        rows = [json.loads(line) for line in z.read('episode-00023/steps.jsonl').splitlines()]
+        assert len(rows) == 3  # Stride affects the index, never original data.
+        assert rows[-1]['action'] is None and rows[-1]['terminated']
+        assert 'episode-00023/rgb/000001.png' in z.namelist()
+    # Changing stride or shard grouping cannot move an episode to a different split.
+    entry = build_shard(tmp_path/'part-0', tmp_path/'restrided.zip', stride=1)
+    with zipfile.ZipFile(tmp_path/'restrided.zip') as z:
+        for split in ('train', 'val', 'test'):
+            for record in json.loads(z.read(f'_index/{split}.json')):
+                assert identities[record['episode']] == split
+
+
+def test_shard_integrity_and_sampler(shard_snapshot, tmp_path):
+    from vision.shards import ShardDataset, ShardSampler
+    dataset = ShardDataset(shard_snapshot, 'train', tmp_path/'cache', 2)
+    whole = list(ShardSampler(dataset, 42, 0))
+    assert sorted(whole) == list(range(len(dataset)))
+    assert whole == list(ShardSampler(dataset, 42, 0))
+    assert whole != list(ShardSampler(dataset, 42, 1))
+    ranks = [list(ShardSampler(dataset, 42, 0, rank, 2)) for rank in range(2)]
+    combined = [i for pair in zip(*ranks) for i in pair]
+    assert combined[:len(whole)] == whole
+    assert len(ranks[0]) == len(ranks[1])
+    corrupt = ShardDataset(shard_snapshot, 'train', tmp_path/'bad-cache', 2)
+    path = Path(corrupt.entries[0]['uri'])
+    path.write_bytes(path.read_bytes()[:-1] + b'x')
+    with pytest.raises(ValueError, match='checksum'):
+        corrupt[0]
+    assert not list((tmp_path/'bad-cache').glob('*.partial'))
+    snapshot = json.loads(shard_snapshot.read_text())
+    snapshot['stride'] = 999
+    shard_snapshot.write_text(json.dumps(snapshot))
+    with pytest.raises(ValueError, match='fingerprint'):
+        ShardDataset(shard_snapshot, 'train', tmp_path/'cache', 2)
+
+
+def test_shard_mid_epoch_resume(shard_snapshot, tmp_path, monkeypatch):
+    import importlib
+    module = importlib.import_module('vision.train')
+    def args(output, resume=None):
+        return SimpleNamespace(manifest=str(shard_snapshot), cache=str(tmp_path/'cache'), cache_shards=2,
+            output=str(output), epochs=1, batch_size=2, lr=.001, beta=.001, warmup_steps=4,
+            max_batches=3, seed=3, latent_dim=8, base_channels=4, device='cpu', resume=resume,
+            accum_steps=2, checkpoint_every=1, ema_decay=.99)
+    out = tmp_path/'interrupted'
+    original = module.save_checkpoint
+    def interrupt(path, model, optimizer, **kwargs):
+        original(path, model, optimizer, **kwargs)
+        if kwargs['global_step'] == 1:
+            raise RuntimeError('simulated interruption')
+    with monkeypatch.context() as m:
+        m.setattr(module, 'save_checkpoint', interrupt)
+        with pytest.raises(RuntimeError, match='interruption'):
+            train(args(out))
+    train(args(out, str(out/'last.pt')))
+    full = tmp_path/'full'
+    train(args(full))
+    _, a = load_model(out/'last.pt', torch.device('cpu'))
+    _, b = load_model(full/'last.pt', torch.device('cpu'))
+    assert a['global_step'] == b['global_step'] == 2
+    for kind in ('model', 'ema'):
+        for key in a[kind]:
+            torch.testing.assert_close(a[kind][key], b[kind][key], atol=0, rtol=0)
+
+
+def test_failed_publish_retains_source(tmp_path, monkeypatch):
+    import vision.shards as shards
+    source = tmp_path/'source'
+    source.write_bytes(b'important trajectory')
+    original = shards.shutil.copyfile
+    def corrupt(src, dst):
+        original(src, dst)
+        Path(dst).write_bytes(b'bad')
+    monkeypatch.setattr(shards.shutil, 'copyfile', corrupt)
+    with pytest.raises(ValueError, match='verification'):
+        shards.publish(source, str(tmp_path/'remote'))
+    assert source.read_bytes() == b'important trajectory'
+
+
+def test_shard_loader_workers(shard_snapshot, tmp_path):
+    from torch.utils.data import DataLoader
+    from vision.shards import ShardDataset, ShardSampler
+    dataset = ShardDataset(shard_snapshot, 'train', tmp_path/'cache', 2)
+    order = list(ShardSampler(dataset, 10, 0))
+    loader = DataLoader(dataset, batch_size=3, sampler=order, num_workers=2,
+                        multiprocessing_context='spawn')
+    observed = []
+    for images, ids in loader:
+        observed.extend(ids.tolist())
+        assert images.shape[1:] == (3, 240, 256)
+    assert observed == order
+    assert len(list((tmp_path/'cache').glob('*.zip'))) <= 2
+
+
+def test_s3_publish_and_download_verification(tmp_path, monkeypatch):
+    import io
+    import sys
+    from vision.shards import publish, fetch
+    objects = {}
+    class FakeS3:
+        def upload_file(self, path, bucket, key):
+            objects[bucket, key] = Path(path).read_bytes()
+        def get_object(self, Bucket, Key):
+            return {'Body': io.BytesIO(objects[Bucket, Key])}
+        def download_file(self, bucket, key, path):
+            Path(path).write_bytes(objects[bucket, key])
+    monkeypatch.setitem(sys.modules, 'boto3', SimpleNamespace(client=lambda service: FakeS3()))
+    source = tmp_path/'source'
+    source.write_bytes(b'trajectory')
+    publish(source, 's3://bucket/prefix/shard.zip')
+    fetch('s3://bucket/prefix/shard.zip', tmp_path/'download')
+    assert (tmp_path/'download').read_bytes() == source.read_bytes()
+
+
+def test_shard_balancing_covers_frames(shard_snapshot, tmp_path):
+    from collections import Counter
+    from vision.shards import ShardDataset, ShardSampler
+    dataset = ShardDataset(shard_snapshot, 'train', tmp_path/'cache', 2)
+    dataset.entries[0]['level'] = 'short'
+    sampler = ShardSampler(dataset, 11, 0)
+    order = list(sampler)
+    assert set(order) == set(range(len(dataset)))
+    counts = Counter(dataset.entries[dataset.locate(i)[0]]['level'] for i in order)
+    assert len(set(counts.values())) == 1
+    assert len(order) == len(sampler)
+
+
+def test_collection_failure_and_restart(recordings, tmp_path, monkeypatch):
+    import shutil
+    import sys
+    from vision.tools import collect_shards
+    work, destination = tmp_path/'work', tmp_path/'objects'
+    monkeypatch.setattr(sys, 'argv', ['collect_shards', '--work', str(work),
+        '--destination', str(destination), '--levels', '1-1', '--episodes', '2',
+        '--episodes-per-shard', '1', '--workers', '1'])
+    calls = []
+    def simulate(command, **kwargs):
+        output = Path(command[command.index('--output')+1])
+        calls.append(output)
+        shutil.copytree(recordings/'episode-00000', output/'episode-00000')
+    monkeypatch.setattr(collect_shards.subprocess, 'run', simulate)
+    original = collect_shards.publish
+    def fail_snapshot(path, uri):
+        if path.suffix == '.json':
+            raise RuntimeError('upload interrupted')
+        original(path, uri)
+    with monkeypatch.context() as m:
+        m.setattr(collect_shards, 'publish', fail_snapshot)
+        with pytest.raises(RuntimeError, match='upload interrupted'):
+            collect_shards.main()
+    assert (work/'pending/shard.zip').exists()
+    assert not (work/'progress.json').exists()
+    collect_shards.main()
+    assert not (work/'pending').exists()
+    progress = json.loads((work/'progress.json').read_text())
+    assert len(progress['shards']) == 2
+    assert Path(progress['snapshot']).exists()
+    count = len(calls)
+    collect_shards.main()
+    assert len(calls) == count  # Completed jobs are never recollected.

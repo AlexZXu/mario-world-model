@@ -69,10 +69,14 @@ def evaluate(model, dataset, device, batch_size=8, output=None, preview=True):
         (output/'metrics.json').write_text(json.dumps(metrics, indent=2)+'\n')
         if not preview:
             return metrics
-        chosen = []
-        for level in sorted({r['level'] for r in dataset.records}):
-            ids = [i for i,r in enumerate(dataset.records) if r['level']==level]
-            chosen += [ids[0], ids[len(ids)//2]]
+        chosen_by_level = defaultdict(list)
+        positions = defaultdict(int)
+        for index, record in enumerate(dataset.records):
+            level = record['level']
+            if positions[level] in (0, totals[level]['n']//2):
+                chosen_by_level[level].append(index)
+            positions[level] += 1
+        chosen = [i for level in sorted(chosen_by_level) for i in chosen_by_level[level]]
         for page in range(0, len(chosen), 16):
             page_ids = chosen[page:page+16]
             canvas = Image.new('RGB', (256*3, 266*len(page_ids)), '#15191f')

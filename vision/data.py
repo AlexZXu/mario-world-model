@@ -154,3 +154,12 @@ def pack(manifest, output, data_root=None):
     (output/'metadata.json').write_text(json.dumps({'fingerprint':dataset.manifest['fingerprint'],
         'frames':counts,'format':'native-rgb-uint8-v1'},indent=2)+'\n')
     return counts
+
+
+def open_dataset(manifest, split, data_root=None, cache=None, full_sequence=False, cache_shards=3):
+    if read_json(manifest).get('schema') == 'mario-shards-v1':
+        if full_sequence:
+            raise ValueError('Dense export requires original recordings: download/extract shards and prepare a legacy manifest')
+        from .shards import ShardDataset
+        return ShardDataset(manifest, split, cache, cache_shards)
+    return FrameDataset(manifest, split, full_sequence=full_sequence, data_root=data_root, cache=cache)
