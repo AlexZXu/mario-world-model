@@ -27,7 +27,7 @@ so a partial shard is never read.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python collect.py --num-procs 2 --num-shards 5   # omit --num-shards to run forever
+.venv/bin/python collect.py --num-processes 2 --num-shards 5   # omit --num-shards to run forever
 .venv/bin/python train.py --max-steps 2000                  # run in another terminal, in parallel
 ```
 
@@ -60,7 +60,7 @@ What to read in the log:
    ```
 4. **Collector**: a CPU instance, spot is fine (e.g. c7i.2xlarge):
    ```bash
-   python collect.py --root s3://BUCKET/run1 --num-procs 8
+   python collect.py --root s3://BUCKET/run1 --num-processes 8
    ```
    It prints upload MB/s per shard. More machines can write to the same root, because
    shard names include the hostname and a random id.
